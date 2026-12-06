@@ -52,6 +52,12 @@ const sockets = new Map(); // id -> WASocket
 const runtime = new Map(); // id -> { status, phone, qr, lastError }
 const reconnectTimers = new Map();
 const reconnectAttempts = new Map(); // id -> nº de reintentos seguidos (para backoff)
+// Código 405 = WhatsApp RECHAZÓ la conexión (no se cura reintentando con las mismas
+// credenciales). staleResets: ya limpiamos UNA vez la sesión inválida para pedir un QR
+// nuevo (no repetir el borrado en bucle). pausedByError: números pausados tras un 405
+// persistente para NO reintentar sin fin (los reactiva el usuario con Reconectar/Quitar).
+const staleResets = new Map(); // id -> bool
+const pausedByError = new Set(); // ids pausados por 405 persistente
 // Guarda los mensajes SALIENTES por id: si el destinatario no descifra y pide un
 // "retry receipt", Baileys llama a getMessage y reenviamos desde aquí. CLAVE para
 // que los 1:1 se ENTREGUEN (si no, quedan en "Esperando este mensaje…").
@@ -274,6 +280,8 @@ async function startProfile(profile) {
     if (connection === "open") {
       const phone = (sock.user?.id || "").split(":")[0].split("@")[0];
       reconnectAttempts.delete(profile.id); // conexión OK: reinicia el backoff
+      staleResets.delete(profile.id);
+      pausedByError.delete(profile.id);
       setRuntime(profile.id, { status: "CONNECTED", qr: null, phone, lastError: null });
       await postStatus(profile, { status: "CONNECTED", phoneNumber: phone, qr: null, lastError: null });
       log(`[${profile.name}] CONECTADO (${phone}).`);
@@ -286,6 +294,8 @@ async function startProfile(profile) {
       if (loggedOut) {
         // Sesión cerrada desde el teléfono: limpiamos credenciales y pedimos QR nuevo.
         reconnectAttempts.delete(profile.id);
+        staleResets.delete(profile.id);
+        pausedByError.delete(profile.id);
         try {
           fs.rmSync(dir, { recursive: true, force: true });
         } catch {}
@@ -293,12 +303,49 @@ async function startProfile(profile) {
         await postStatus(profile, { status: "DISCONNECTED", lastError: "Sesión cerrada desde el teléfono", phoneNumber: null, qr: null });
         log(`[${profile.name}] desconectado (logout). Vuelve a añadirlo para escanear.`);
       } else {
+        const linking = prevStatus === "QR_PENDING";
+        const attempts = reconnectAttempts.get(profile.id) || 0;
+        // Código 405 = WhatsApp RECHAZÓ la conexión ("Connection Failure"), casi siempre
+        // ANTES de emitir el QR. Si ocurre intentando RESUMIR una sesión guardada (no
+        // estamos mostrando QR), esa sesión local quedó inválida y el bucle NO se cura
+        // solo (reintenta las mismas credenciales → otro 405, sin QR). Lo auto-sanamos
+        // UNA vez: borramos la sesión y reconectamos en limpio para forzar un QR nuevo.
+        const refused = code === 405;
+        let hasCreds = false;
+        try {
+          hasCreds = fs.existsSync(path.join(dir, "creds.json"));
+        } catch {}
+        if (refused && !linking && hasCreds && !staleResets.get(profile.id)) {
+          staleResets.set(profile.id, true);
+          reconnectAttempts.delete(profile.id);
+          try {
+            fs.rmSync(dir, { recursive: true, force: true });
+          } catch {}
+          const msg = "La sesión guardada quedó inválida (405). Limpiando y pidiendo un QR nuevo…";
+          setRuntime(profile.id, { status: "CONNECTING", qr: null, lastError: msg });
+          await postStatus(profile, { status: "CONNECTING", qr: null, lastError: msg });
+          log(`[${profile.name}] sesión rechazada (405): limpio credenciales y pido QR nuevo.`);
+          scheduleReconnect(profile, 1500);
+          return;
+        }
+        // Si WhatsApp SIGUE rechazando (405) tras limpiar y reintentar, el número está
+        // restringido, es un virtual marcado, o sigue vinculado/abierto en OTRO equipo.
+        // Cortamos el bucle mudo y damos la acción concreta (lo reactiva "Reconectar").
+        if (refused && attempts >= 4) {
+          reconnectAttempts.delete(profile.id);
+          staleResets.delete(profile.id);
+          pausedByError.add(profile.id);
+          const msg =
+            "WhatsApp rechazó la conexión (código 405). Pulsa Quitar y vuelve a añadir el número para escanear un QR nuevo. Si persiste: ciérralo en otros equipos (laptop / WhatsApp → Dispositivos vinculados) o el número puede estar restringido por WhatsApp.";
+          setRuntime(profile.id, { status: "DISCONNECTED", qr: null, lastError: msg });
+          await postStatus(profile, { status: "DISCONNECTED", qr: null, lastError: msg });
+          log(`[${profile.name}] conexión rechazada (405) tras varios intentos: pauso y pido re-vincular.`);
+          return; // sin reintento: el usuario decide (Reconectar, o Quitar + Añadir)
+        }
         // ¿Estaba en fase de vinculación (mostrando QR) y cayó sin conectar nunca?
         // Tras varios intentos así, casi siempre NO es la app: el número está
         // restringido/baneado por WhatsApp, es un virtual marcado, o llegó al máximo
         // de dispositivos vinculados (4). Lo decimos claro en vez de un bucle mudo.
-        const linking = prevStatus === "QR_PENDING";
-        const attempts = reconnectAttempts.get(profile.id) || 0;
         const hint =
           linking && attempts >= 2
             ? `No se logra vincular (código ${code ?? "?"}). Escanea el QR pronto; si sigue fallando, ese número puede estar restringido por WhatsApp o tener 4 dispositivos vinculados — prueba con otro número.`
@@ -425,6 +472,8 @@ ipcMain.handle("profiles:add", async (_e, data) => {
 });
 ipcMain.handle("profiles:remove", async (_e, id) => {
   stopProfile(id);
+  staleResets.delete(id);
+  pausedByError.delete(id);
   try {
     fs.rmSync(sessionDir(id), { recursive: true, force: true });
   } catch {}
@@ -440,6 +489,8 @@ ipcMain.handle("profiles:reconnect", async (_e, id) => {
     clearTimeout(reconnectTimers.get(id));
     reconnectTimers.delete(id);
     reconnectAttempts.delete(id);
+    staleResets.delete(id); // permite auto-sanar la sesión otra vez si hiciera falta
+    pausedByError.delete(id); // reactiva un número que habíamos pausado por 405
     const s = sockets.get(id);
     try {
       s?.end(undefined);
@@ -507,6 +558,9 @@ app.whenReady().then(() => {
     for (const p of profiles) {
       const st = runtime.get(p.id)?.status;
       if (st === "CONNECTED" || st === "QR_PENDING") continue;
+      // Número pausado por un 405 persistente: NO lo relevantamos (sería volver al bucle).
+      // Lo reactiva el usuario con Reconectar o Quitar + Añadir.
+      if (pausedByError.has(p.id)) continue;
       if (sockets.has(p.id) || reconnectTimers.has(p.id)) continue;
       log(`[${p.name}] vigilante: sin conexión, reintentando…`);
       scheduleReconnect(p, 1000);
